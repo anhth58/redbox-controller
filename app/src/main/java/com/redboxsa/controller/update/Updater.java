@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.net.Uri;
 import android.provider.Settings;
 import android.telephony.TelephonyManager;
@@ -46,9 +47,10 @@ public final class Updater {
 
     private static final int REINSTALL_ATTEMPTS = 3;
     private static final long REINSTALL_PAUSE_MS = 5_000;
+    private static final long LAUNCH_AGAIN_AFTER_INSTALL_MS = 10_000;
 
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
-    private static final AtomicBoolean BUSY = new AtomicBoolean();
+    static final AtomicBoolean BUSY = new AtomicBoolean();
 
     private Updater() {
     }
@@ -82,7 +84,24 @@ public final class Updater {
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
+    /**
+     * After an install: Android reports success a moment before its last clean-up step force-stops the package again
+     * ("pkg removed"), which killed a locker opened at once (seen on Android 6: the locker stayed off screen for hours).
+     * Open it now and once more after that step; a second open of a running locker only brings it to the front.
+     */
+    private static void launchLockerAfterInstall(Context context) throws InterruptedException {
+        launchLocker(context);
+        Thread.sleep(LAUNCH_AGAIN_AFTER_INSTALL_MS);
+        launchLocker(context);
+    }
+
     private static void runOnce(Context context) throws InterruptedException {
+        try {
+            // Before the clean-up below: an install the device did not survive keeps its apk for the night retry.
+            LockerInstallGuard.checkInterruptedInstall(context);
+        } catch (Exception e) {
+            Log.e(TAG, "Checking for an interrupted locker install failed", e);
+        }
         // Finished files left by a cycle killed mid-way (reboot, power loss). Never locker.apk / locker-backup.apk (recovery
         // copies), and never the .part files: those are resumed, so a weak SIM connection does not pay for the same bytes twice.
         for (String name : new String[]{Delta.patchFile(context.getPackageName()), Delta.patchFile(LOCKER_PACKAGE),
@@ -97,6 +116,12 @@ public final class Updater {
 
         String uuid = deviceId(context);
         Log.i(TAG, "Check: controller " + BuildConfig.VERSION_CODE + ", uuid " + uuid + ", server " + server(context, uuid));
+        try {
+            // Offline, before anything that can take long: the after-boot ADB window must not outlive its 30 minutes.
+            RemoteAdb.closeIfDue(context);
+        } catch (Exception e) {
+            Log.e(TAG, "Remote ADB step failed", e);
+        }
         String error = null;
         // Each step catches everything: a failure in one never skips the locker update.
         // New features go after updateLocker(), in their own try/catch.
@@ -111,6 +136,13 @@ public final class Updater {
         } catch (Exception e) {
             Log.e(TAG, "Locker update check failed", e);
             error = (error == null ? "" : error + "; ") + "locker: " + e;
+        }
+        try {
+            // Every cycle (30 min): a locker left in the background (killed by an install, closed, covered by another app)
+            // comes back on screen. Already in front, this changes nothing: its singleTop MainActivity keeps its screen.
+            launchLocker(context);
+        } catch (Exception e) {
+            Log.e(TAG, "Bringing the locker to the front failed", e);
         }
         try {
             TimeSync.run(context);
@@ -156,7 +188,9 @@ public final class Updater {
         if (data == null) return;
         State.setControllerLatest(context, data.optInt("new_version"));
         State.setServerTimeZone(context, data.optString("timezone", null));
-        if (data.optInt("new_version") <= BuildConfig.VERSION_CODE || !approved(data)) return;
+        boolean offered = data.optInt("new_version") > BuildConfig.VERSION_CODE && approved(data);
+        dropKeptApk(context, KEPT_CONTROLLER, offered ? data.optString("apk_url") : null);
+        if (!offered) return;
         String apkUrl = data.getString("apk_url");
         if (Http.fetchedRecently(context, apkUrl, Http.REFETCH_AFTER_MS)) {
             Log.i(TAG, "Controller apk already fetched in the last 24 h, not again: " + apkUrl);
@@ -165,7 +199,9 @@ public final class Updater {
 
         File apk = new File(context.getFilesDir(), "controller.apk");
         try {
-            if (!Delta.build(context, data, context.getPackageName(), apk)) Http.download(context, apkUrl, apk);
+            if (!useKeptApk(context, KEPT_CONTROLLER, apk) && !Delta.build(context, data, context.getPackageName(), apk)) {
+                Http.download(context, apkUrl, apk);
+            }
             Http.markFetched(context, apkUrl);
             PackageInfo info = verify(context, apk, context.getPackageName());
             // Guards against an endless download/install loop when the server number and the apk disagree.
@@ -178,6 +214,7 @@ public final class Updater {
             // On success Android kills this process here; AutoStartReceiver (MY_PACKAGE_REPLACED) restarts the job.
             Installer.install(context, apk);
             EventLog.add(context, "CONTROLLER_UPDATE_FAILED", "install refused, see INSTALL_FAILED");
+            keepApk(context, KEPT_CONTROLLER, apkUrl, apk);
         } catch (IOException e) {
             EventLog.add(context, "CONTROLLER_UPDATE_FAILED", String.valueOf(e.getMessage()));
             throw e;
@@ -198,23 +235,31 @@ public final class Updater {
         String apkUrl = data.optString("apk_url");
         // A missing locker is retried every 2 h (a power cut between download and install must not leave it down for a day).
         long refetchAfter = installed == null ? 2 * 60 * 60 * 1000L : Http.REFETCH_AFTER_MS;
-        if ((installed == null || newVersion) && Http.fetchedRecently(context, apkUrl, refetchAfter)) {
+        dropKeptApk(context, KEPT_LOCKER, installed == null || newVersion ? apkUrl : null);
+        if (installed != null && newVersion && LockerInstallGuard.crashedBefore(context, apkUrl)) {
+            // Special case: this apk made the device restart while installing (LockerInstallGuard).
+            retryAfterCrash(context, apkUrl, installed, savedLocker);
+        } else if ((installed == null || newVersion) && Http.fetchedRecently(context, apkUrl, refetchAfter)) {
             Log.i(TAG, "Locker apk already fetched recently, not again: " + apkUrl);
         } else if (installed == null || newVersion) {
             File download = new File(context.getFilesDir(), "locker-download.apk");
             try {
-                if (installed == null || !Delta.build(context, data, LOCKER_PACKAGE, download)) {
+                if (!useKeptApk(context, KEPT_LOCKER, download)
+                        && (installed == null || !Delta.build(context, data, LOCKER_PACKAGE, download))) {
                     Http.download(context, data.getString("apk_url"), download);
                 }
                 Http.markFetched(context, apkUrl);
                 PackageInfo apk = verify(context, download, LOCKER_PACKAGE);
+                LockerInstallGuard.markInstalling(context, apkUrl, download, installed, apk);
                 if (installed != null && sameAsInstalled(context, download)) {
                     // Server still reports an old version: reinstalling would only kill the running locker.
                     EventLog.add(context, "LOCKER_UPDATE_SKIPPED", "apk " + apk.versionName + " is already installed");
                 } else {
                     EventLog.add(context, "LOCKER_UPDATE", (installed == null ? "not installed" : versionOf(installed))
                             + " -> " + versionOf(apk));
-                    if (installLocker(context, download, apk) && !download.renameTo(savedLocker)) {
+                    if (!installLocker(context, download, apk)) {
+                        keepApk(context, KEPT_LOCKER, apkUrl, download);
+                    } else if (!download.renameTo(savedLocker)) {
                         // Only an apk that installed fine on this device becomes the recovery copy.
                         Log.w(TAG, "Cannot save " + savedLocker);
                     }
@@ -223,14 +268,103 @@ public final class Updater {
                 EventLog.add(context, "LOCKER_UPDATE_FAILED", String.valueOf(e.getMessage()));
                 throw e;
             } finally {
+                LockerInstallGuard.clearInstalling(context);
                 download.delete();
             }
         }
         if (data.optBoolean("start_app")) launchLocker(context);
     }
 
+    /**
+     * The apk made the device restart while installing: tried again only in the night window, once a night, from the
+     * copy kept on the device; never after {@link LockerInstallGuard#MAX_CRASHES} crashes. The old locker keeps running.
+     */
+    private static void retryAfterCrash(Context context, String apkUrl, PackageInfo installed, File savedLocker)
+            throws IOException, InterruptedException {
+        String name = LockerInstallGuard.fileName(apkUrl);
+        String wait = LockerInstallGuard.whyWait(context);
+        if (wait != null) {
+            Log.i(TAG, "Locker apk " + name + " " + wait);
+            return;
+        }
+        File apk = LockerInstallGuard.pendingApk(context);
+        try {
+            if (!apk.isFile()) Http.download(context, apkUrl, apk);
+            PackageInfo info = verify(context, apk, LOCKER_PACKAGE);
+            LockerInstallGuard.markRetry(context);
+            int crashes = LockerInstallGuard.crashes(context);
+            EventLog.add(context, "LOCKER_INSTALL_RETRY", "Night try " + (crashes + 1) + " of " + LockerInstallGuard.MAX_CRASHES
+                    + ": " + versionOf(installed) + " -> " + versionOf(info) + " (" + name + "); the device restarted during "
+                    + crashes + " earlier install(s) of this apk since its last normal restart");
+            LockerInstallGuard.markInstalling(context, apkUrl, apk, installed, info);
+            if (installLocker(context, apk, info)) {
+                LockerInstallGuard.clearCrashes(context);
+                if (!apk.renameTo(savedLocker)) Log.w(TAG, "Cannot save " + savedLocker);
+            } else {
+                EventLog.add(context, "LOCKER_INSTALL_RETRY_FAILED", "Android refused " + name + " (see INSTALL_FAILED); "
+                        + versionOf(installed) + " keeps running, next try tomorrow night");
+            }
+        } catch (IOException e) {
+            // A broken kept copy is downloaded again for the next night.
+            apk.delete();
+            EventLog.add(context, "LOCKER_UPDATE_FAILED", "night try of " + name + ": " + e.getMessage());
+            throw e;
+        } finally {
+            LockerInstallGuard.clearInstalling(context);
+        }
+    }
+
+    /*
+     * An apk that downloaded fine but that Android refused to install is kept, so the next try (24 h later, or 2 h for a
+     * missing locker) does not pay for the same SIM data again. Kept only while the server offers the same apk_url.
+     */
+    static final String KEPT_LOCKER = "locker-failed.apk";
+    static final String KEPT_CONTROLLER = "controller-failed.apk";
+
+    private static String what(String keptName) {
+        return KEPT_LOCKER.equals(keptName) ? "locker" : "controller";
+    }
+
+    private static SharedPreferences keptPrefs(Context context) {
+        return context.getSharedPreferences("kept_apk", Context.MODE_PRIVATE);
+    }
+
+    static void keepApk(Context context, String name, String url, File apk) {
+        if (!apk.renameTo(new File(context.getFilesDir(), name))) return;
+        keptPrefs(context).edit().putString(name, url).commit();
+        EventLog.add(context, "APK_KEPT", what(name) + ": " + LockerInstallGuard.fileName(url) + " was not installed: kept on the device,"
+                + " the next try installs it without downloading it again");
+    }
+
+    /** @return true when the kept apk is now {@code target} (dropKeptApk already checked it is the offered one) */
+    static boolean useKeptApk(Context context, String name, File target) {
+        File kept = new File(context.getFilesDir(), name);
+        String url = keptPrefs(context).getString(name, null);
+        if (url == null || !kept.isFile() || !kept.renameTo(target)) return false;
+        keptPrefs(context).edit().remove(name).commit();
+        EventLog.add(context, "APK_KEPT_USED", what(name) + ": trying " + LockerInstallGuard.fileName(url)
+                + " again from the copy kept after its failed install, no download");
+        return true;
+    }
+
+    /** Deletes the kept apk unless the server still offers it ({@code offeredUrl} null: no update offered). */
+    static void dropKeptApk(Context context, String name, String offeredUrl) {
+        File kept = new File(context.getFilesDir(), name);
+        String url = keptPrefs(context).getString(name, null);
+        if (url == null) {
+            kept.delete(); // nothing says which apk it is
+            return;
+        }
+        if (url.equals(offeredUrl) && kept.isFile()) return;
+        boolean deleted = kept.delete();
+        keptPrefs(context).edit().remove(name).commit();
+        if (deleted) EventLog.add(context, "APK_KEPT_DELETED", what(name) + ": the server now offers "
+                + (offeredUrl == null ? "no update" : LockerInstallGuard.fileName(offeredUrl))
+                + ": deleted the kept copy of " + LockerInstallGuard.fileName(url) + " that had failed to install");
+    }
+
     @SuppressWarnings("deprecation")
-    private static String versionOf(PackageInfo info) {
+    static String versionOf(PackageInfo info) {
         return info.versionName + " (" + info.versionCode + ")";
     }
 
@@ -238,7 +372,7 @@ public final class Updater {
     private static void reinstallLocker(Context context, File apk) throws InterruptedException {
         if (installWithRetries(context, apk)) {
             EventLog.add(context, "LOCKER_REINSTALLED", "from the saved apk");
-            launchLocker(context);
+            launchLockerAfterInstall(context);
         } else {
             EventLog.add(context, "LOCKER_STILL_MISSING", "retrying from the saved apk next cycle");
         }
@@ -249,7 +383,7 @@ public final class Updater {
      * after copying the running apk aside so the locker can always be put back if the new one does not install.
      */
     @SuppressWarnings("deprecation")
-    private static boolean installLocker(Context context, File apk, PackageInfo apkInfo) throws InterruptedException, IOException {
+    static boolean installLocker(Context context, File apk, PackageInfo apkInfo) throws InterruptedException, IOException {
         int status = install(context, apk);
         PackageInfo current = installedInfo(context);
         // Only Android's downgrade refusal (INCOMPATIBLE) for a lower versionCode: any other failure (no install permission,
@@ -273,7 +407,7 @@ public final class Updater {
         }
         if (status == PackageInstaller.STATUS_SUCCESS) EventLog.add(context, "LOCKER_INSTALLED", versionOf(apkInfo));
         // Installing replaces the running locker (or brings back the old one): put it on screen again.
-        launchLocker(context);
+        launchLockerAfterInstall(context);
         return status == PackageInstaller.STATUS_SUCCESS;
     }
 
@@ -285,7 +419,7 @@ public final class Updater {
         return false;
     }
 
-    private static PackageInfo installedInfo(Context context) {
+    static PackageInfo installedInfo(Context context) {
         try {
             return context.getPackageManager().getPackageInfo(LOCKER_PACKAGE, 0);
         } catch (PackageManager.NameNotFoundException e) {
@@ -310,7 +444,7 @@ public final class Updater {
 
     /** Rejects truncated files and foreign apks before anything is installed or removed. */
     @SuppressWarnings("deprecation")
-    private static PackageInfo verify(Context context, File apk, String expectedPackage) throws IOException {
+    static PackageInfo verify(Context context, File apk, String expectedPackage) throws IOException {
         PackageManager pm = context.getPackageManager();
         PackageInfo archive = pm.getPackageArchiveInfo(apk.getPath(), PackageManager.GET_SIGNATURES);
         if (archive == null) throw new IOException("Not a valid apk: " + apk);
@@ -330,7 +464,7 @@ public final class Updater {
         return archive;
     }
 
-    private static boolean sameAsInstalled(Context context, File apk) {
+    static boolean sameAsInstalled(Context context, File apk) {
         try {
             File installed = new File(context.getPackageManager().getApplicationInfo(LOCKER_PACKAGE, 0).sourceDir);
             return Arrays.equals(sha256(installed), sha256(apk));
@@ -376,6 +510,15 @@ public final class Updater {
         return data.optBoolean("auto_update") || data.optBoolean("approved_apk");
     }
 
+    /**
+     * No uuid saved yet and the phone permission (IMEI) not granted: MainActivity asks for it until the locker app
+     * hands its uuid over. Android 6-9 only: from Android 10 the permission no longer gives the IMEI to a normal app.
+     */
+    public static boolean needsPhonePermission(Context context) {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && savedDeviceId(context) == null
+                && context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED;
+    }
+
     /** uuid handed over by the locker app (ControllerProvider): adopted only while this controller has none saved. */
     static void setLockerDeviceId(Context context, String id) {
         if (id != null && !id.isEmpty() && savedDeviceId(context) == null) {
@@ -397,7 +540,7 @@ public final class Updater {
     static String deviceId(Context context) {
         String id = savedDeviceId(context);
         if (id != null) return id;
-        // IMEI only if the permission was granted earlier (never asked for any more); the IPCs have no telephony anyway.
+        // IMEI (what the locker app uses) once the permission is granted: asked by MainActivity while there is no uuid.
         if (context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
             try {
                 id = context.getSystemService(TelephonyManager.class).getDeviceId();

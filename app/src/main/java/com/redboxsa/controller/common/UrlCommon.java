@@ -10,7 +10,7 @@ public class UrlCommon {
     public static final String STAGE = "https://stage.redboxsa.com";
 
     /** Test devices: lockers follow the server their locker app uses; the N62 test terminal uses dev. Everything else is production. */
-    private static final List<String> TEST_UUIDS = Arrays.asList("197c54c405e513f8", "866732032337033",
+    private static final List<String> TEST_UUIDS = Arrays.asList("197c54c405e513f8", "866732032337033", "703b79c09208f3da",
             "d01baa87f9a13f0b"); // N62 test terminal (Nearpay sandbox installed); ANDROID_ID as this app sees it
 
     /**

@@ -1,6 +1,7 @@
 package com.redboxsa.controller.update;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.util.Log;
 
@@ -24,6 +25,9 @@ import okio.Okio;
  */
 final class Delta {
 
+    /** Patch download with no byte, or rebuild killed: after this many, the full apk instead. */
+    private static final int MAX_TRIES = 3;
+
     private Delta() {
     }
 
@@ -42,19 +46,52 @@ final class Delta {
         JSONObject match = installed == null ? null : matchingPatch(context, data, packageName, installed);
         if (match == null) return false;
 
+        SharedPreferences prefs = context.getSharedPreferences("delta", Context.MODE_PRIVATE);
+        String sha = match.optString("patch_sha256");
+        int stalls = count(prefs, packageName, sha, ".stalls");
+        int starts = count(prefs, packageName, sha, ".starts");
+        if (starts >= MAX_TRIES) {
+            EventLog.add(context, "PATCH_FAILED", packageName + ": rebuilding the apk from this patch was started " + starts
+                    + " times and never finished (the app was killed, most likely out of memory); downloading the full apk");
+            return false;
+        }
+        if (stalls >= MAX_TRIES) {
+            EventLog.add(context, "PATCH_FAILED", packageName + ": the patch download got no byte " + stalls
+                    + " times in a row; downloading the full apk");
+            return false;
+        }
+
         File patch = new File(context.getFilesDir(), patchFile(packageName));
+        File part = new File(patch.getPath() + ".part");
+        long partBefore = part.length();
         try {
-            Http.download(context, match.optString("patch_url"), patch);
+            // Some APIs send the url HTML-escaped.
+            Http.download(context, match.optString("patch_url").replace("&amp;", "&"), patch);
+            setCount(prefs, packageName, sha, ".stalls", 0);
         } catch (Http.StatusException | IllegalArgumentException e) { // refused by the server, or a malformed patch_url
             EventLog.add(context, "PATCH_FAILED", packageName + ": " + e + "; downloading the full apk");
             return false;
+        } catch (IOException e) {
+            // Bytes came in: a weak network, resume next cycle. No byte right after the version API answered: the patch host
+            // is likely blocked or down (DNS, TLS, firewall), and without this the full apk would never be tried.
+            boolean progress = part.length() > 0 && part.length() != partBefore;
+            int n = progress ? 0 : stalls + 1;
+            setCount(prefs, packageName, sha, ".stalls", n);
+            if (n < MAX_TRIES) throw e;
+            EventLog.add(context, "PATCH_FAILED", packageName + ": the patch download got no byte " + n
+                    + " times in a row (" + e + "); downloading the full apk");
+            return false;
         }
         try {
-            if (!Updater.hex(Updater.sha256(patch)).equalsIgnoreCase(match.optString("patch_sha256"))) {
+            if (!Updater.hex(Updater.sha256(patch)).equalsIgnoreCase(sha)) {
                 throw new IOException("patch sha256 mismatch");
             }
+            // Counted on disk before the rebuild: a process killed during it (low memory) skips the finally below.
+            setCount(prefs, packageName, sha, ".starts", starts + 1);
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
                 Patch.patch(readAll(installed), readAll(patch), out);
+            } finally {
+                setCount(prefs, packageName, sha, ".starts", starts);
             }
             if (!Updater.hex(Updater.sha256(target)).equalsIgnoreCase(data.optString("apk_sha256"))) {
                 throw new IOException("rebuilt apk sha256 mismatch");
@@ -102,6 +139,19 @@ final class Delta {
             EventLog.add(context, "PATCH_FAILED", packageName + ": " + e + "; downloading the full apk");
             return null;
         }
+    }
+
+    /** Counts belong to one patch per package: a different patch (new version) starts from 0. */
+    private static int count(SharedPreferences prefs, String packageName, String sha, String what) {
+        return sha.equals(prefs.getString(packageName + ".sha", null)) ? prefs.getInt(packageName + what, 0) : 0;
+    }
+
+    private static void setCount(SharedPreferences prefs, String packageName, String sha, String what, int n) {
+        SharedPreferences.Editor editor = prefs.edit();
+        if (!sha.equals(prefs.getString(packageName + ".sha", null))) {
+            editor.putString(packageName + ".sha", sha).remove(packageName + ".stalls").remove(packageName + ".starts");
+        }
+        editor.putInt(packageName + what, n).commit();
     }
 
     private static byte[] readAll(File file) throws IOException {

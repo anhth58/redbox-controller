@@ -18,6 +18,7 @@ public class UpdateJobService extends JobService {
 
     private static final int PERIODIC_JOB_ID = 1;
     private static final int RUN_NOW_JOB_ID = 2;
+    private static final int CLOSE_ADB_JOB_ID = 3;
     private static final long INTERVAL_MS = 30 * 60 * 1000L;
 
     /** Idempotent: leaves an existing periodic job alone so its 30-minute rhythm is not reset. */
@@ -42,8 +43,24 @@ public class UpdateJobService extends JobService {
                         .build());
     }
 
+    /** Closes the after-boot ADB window on time, even when an update cycle is busy then (see RemoteAdb). */
+    static void closeAdbLater(Context context, long delayMs) {
+        context.getSystemService(JobScheduler.class).schedule(
+                new JobInfo.Builder(CLOSE_ADB_JOB_ID, new ComponentName(context, UpdateJobService.class))
+                        .setMinimumLatency(delayMs)
+                        .setOverrideDeadline(delayMs + 60 * 1000L)
+                        .build());
+    }
+
     @Override
     public boolean onStartJob(JobParameters params) {
+        if (params.getJobId() == CLOSE_ADB_JOB_ID) {
+            new Thread(() -> {
+                RemoteAdb.closeIfDue(this);
+                jobFinished(params, false);
+            }).start();
+            return true;
+        }
         Updater.runAsync(this, () -> jobFinished(params, false));
         return true;
     }
