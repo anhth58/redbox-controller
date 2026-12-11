@@ -5,9 +5,12 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import org.json.JSONException;
+
+import java.io.FileNotFoundException;
 
 /**
  * The locker app's line to the controller, called every 5 minutes when the locker pings its server.
@@ -24,6 +27,14 @@ import org.json.JSONException;
  * String status = out.getString("status");   // JSON to forward to the server as is
  * </pre>
  * A controller older than versionCode 8 has no such provider: the call throws, which itself means "controller outdated".
+ *
+ * Door driver (versionCode 11 and later; older controllers return null, which means "not supported"):
+ * <pre>
+ * call(uri, "door_driver", "off" | "on" | "status", null).getString("door_driver")
+ *     // {"state": "on|off|missing", "changed": bool, "how": "...", "error": null or "..."}, see DoorDriver
+ * call(uri, "driver_logs", null, null).getString("driver_logs")   // {"files": ["2026-12-10.txt", ...], "error": ...}
+ * openInputStream(content://com.redboxsa.controllerapp.sync/driver_logs/2026-12-10.txt)   // one daily log, read-only
+ * </pre>
  */
 public class ControllerProvider extends ContentProvider {
 
@@ -38,6 +49,16 @@ public class ControllerProvider extends ContentProvider {
     public Bundle call(String method, String arg, Bundle extras) {
         // Manifest permissions do not cover call(): check it here.
         getContext().enforceCallingPermission(PERMISSION, "Locker app only");
+        if ("door_driver".equals(method)) {
+            Bundle out = new Bundle();
+            out.putString("door_driver", DoorDriver.handle(getContext(), arg).toString());
+            return out;
+        }
+        if ("driver_logs".equals(method)) {
+            Bundle out = new Bundle();
+            out.putString("driver_logs", DoorDriver.logFiles(getContext()).toString());
+            return out;
+        }
         if (!"sync".equals(method)) return null;
 
         if (extras != null) {
@@ -61,6 +82,17 @@ public class ControllerProvider extends ContentProvider {
             Log.e(Updater.TAG, "Cannot build status", e);
         }
         return out;
+    }
+
+    /** Read-only access to one Zhilai driver daily log: content://com.redboxsa.controllerapp.sync/driver_logs/NAME. */
+    @Override
+    public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        getContext().enforceCallingPermission(PERMISSION, "Locker app only");
+        java.util.List<String> path = uri.getPathSegments();
+        if (!"r".equals(mode) || path.size() != 2 || !"driver_logs".equals(path.get(0))) {
+            throw new FileNotFoundException("Only driver_logs/<daily log> can be read: " + uri);
+        }
+        return ParcelFileDescriptor.open(DoorDriver.logFile(path.get(1)), ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override

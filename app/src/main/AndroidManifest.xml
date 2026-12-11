@@ -19,6 +19,11 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.SET_TIME_ZONE"
         tools:ignore="ProtectedPermissions" />
+    <!-- Turning the Zhilai door driver off/on on Android 6 (platform key); Android 11 hides it as device owner instead. -->
+    <uses-permission android:name="android.permission.CHANGE_COMPONENT_ENABLED_STATE"
+        tools:ignore="ProtectedPermissions" />
+    <!-- Driver logs (/sdcard/zhilai) for the locker app on Android 11; the device owner grants it to itself, no popup. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
 
     <!-- Locker app <-> controller (ControllerProvider). Same signing key only; the locker declares it too,
          so the grant does not depend on which app is installed first. -->
